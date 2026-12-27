@@ -36,7 +36,7 @@ def format_github_annotation(
     command = "error"
     if finding.severity == Severity.WARNING:
         command = "warning"
-    elif finding.severity == Severity.INFO:
+    elif finding.severity in (Severity.INFO, Severity.HINT):
         command = "notice"
 
     params: list[str] = []

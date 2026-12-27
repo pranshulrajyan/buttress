@@ -742,3 +742,19 @@ def test_github_actions_format_multiple() -> None:
     assert lines[0].startswith("::error ")
     assert lines[1].startswith("::warning ")
 
+@pytest.mark.parametrize(
+    "severity",
+    [Severity.INFO, Severity.HINT],
+)
+def test_github_actions_info_and_hint_use_notice(severity: Severity) -> None:
+    finding = Finding(
+        id="f1",
+        rule_name="TestRule",
+        contract_type="test",
+        severity=severity,
+        message="Informational finding",
+    )
+
+    annotation = format_github_annotation(finding)
+
+    assert annotation.startswith("::notice ")
