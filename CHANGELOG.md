@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **No-Op Module Delete Preserves TOML Files (#121)**: Updated `mod_cmd` (`src/buttress/cli/commands/mod_cmd.py`) to avoid creating missing `[tool]`/`[tool.buttress]` tables, only assign `modules` when a boundary is actually removed, and pass `skip_if_unchanged=True` to `update_toml_transaction()` so `buttress mod delete <missing>` leaves `buttress.toml` and `pyproject.toml` byte-for-byte unchanged while still raising `ConfigurationError` on malformed `[tool]` or `[tool.buttress]` tables (aligned with #140), with regression tests in `tests/unit/test_cli_commands.py`.
+- **GitHub Actions HINT Severity Annotation (#150)**: Map `Severity.HINT` findings to `::notice` instead of the default `::error` in `format_github_annotation()`, preserving existing ERROR, WARNING, and INFO behavior. Added regression tests for INFO and HINT severities.
 
 ## [0.3.0] - 2026-12-27
 
