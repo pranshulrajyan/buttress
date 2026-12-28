@@ -625,49 +625,73 @@ class SourceCodeTransformer:
         node: ast.Import | ast.ImportFrom,
         symbol: Optional[str],
         target_module: Optional[str] = None,
+        message: Optional[str] = None,
     ) -> Optional[ast.alias]:
         """Match the target alias within an Import or ImportFrom AST node."""
 
-        # 1. Prefer an exact dotted module match.
+        def _pick_alias(matches: list[ast.alias]) -> ast.alias:
+            if symbol and len(matches) > 1:
+                for alias in matches:
+                    if alias.asname == symbol or alias.name == symbol:
+                        return alias
+            return matches[0]
+
+        # 1. Prefer exact dotted/qualified module match before suffix match.
         if target_module:
             if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if (
-                        alias.name == target_module
-                        or alias.name.endswith("." + target_module)
-                    ):
-                        return alias
-
+                exact = [a for a in node.names if a.name == target_module]
+                if exact:
+                    return _pick_alias(exact)
+                suffix = [
+                    a for a in node.names if a.name.endswith("." + target_module)
+                ]
+                if suffix:
+                    return _pick_alias(suffix)
             elif isinstance(node, ast.ImportFrom) and node.module:
-                for alias in node.names:
-                    full_name = f"{node.module}.{alias.name}"
+                exact = [
+                    a
+                    for a in node.names
+                    if f"{node.module}.{a.name}" == target_module
+                ]
+                if exact:
+                    return _pick_alias(exact)
+                if node.level > 0:
+                    suffix = [
+                        a
+                        for a in node.names
+                        if target_module.endswith(f".{node.module}.{a.name}")
+                    ]
+                    if suffix:
+                        return _pick_alias(suffix)
 
-                    if (
-                        full_name == target_module
-                        or (
-                            node.level > 0
-                            and target_module.endswith("." + full_name)
-                        )
-                    ):
-                        return alias
-
-        # 2. Preserve the existing symbol-based matching.
-        if not symbol:
-            return None
-
-        if isinstance(node, ast.ImportFrom):
-            return next(
+        # 2. Prefer exact symbol/alias match before message or root-package fallback.
+        if symbol:
+            exact_sym = next(
                 (a for a in node.names if a.asname == symbol or a.name == symbol),
                 None,
             )
+            if exact_sym is not None:
+                return exact_sym
+
+        # 3. Match exact quoted alias names from the finding message before root fallback.
+        if message:
+            msg_matches = [
+                a
+                for a in node.names
+                if f"'{a.name}'" in message or (a.asname and f"'{a.asname}'" in message)
+            ]
+            if msg_matches:
+                return _pick_alias(msg_matches)
+
+        # 4. Preserve root-package fallback for dotted `import pkg.sub` statements.
+        if not symbol or isinstance(node, ast.ImportFrom):
+            return None
 
         return next(
             (
                 a
                 for a in node.names
-                if a.asname == symbol
-                or a.name == symbol
-                or (not a.asname and a.name.split(".")[0] == symbol)
+                if not a.asname and a.name.split(".")[0] == symbol
             ),
             None,
         )
@@ -866,6 +890,7 @@ class SourceCodeTransformer:
         file_path: Path,
         symbol: Optional[str] = None,
         target_module: Optional[str] = None,
+        message: Optional[str] = None,
     ) -> tuple[FileEdit, str, bool]:
         """Compute the edit to remove/split an import node and extract its standalone statement.
 
@@ -890,6 +915,7 @@ class SourceCodeTransformer:
             node,
             symbol,
             target_module=target_module,
+            message=message,
         )
 
         if matching_alias is not None and len(node.names) > 1:
@@ -1051,6 +1077,7 @@ class SourceCodeTransformer:
             file_path=file_path,
             symbol=symbol,
             target_module=target_module,
+            message=message,
         )
         modified = SourceCodeTransformer.apply_edits(source, [edit])
         return modified, [edit]
@@ -1122,6 +1149,7 @@ class SourceCodeTransformer:
             file_path=file_path,
             symbol=symbol,
             target_module=target_module,
+            message=message,
         )
         edits: list[FileEdit] = [primary_edit]
 

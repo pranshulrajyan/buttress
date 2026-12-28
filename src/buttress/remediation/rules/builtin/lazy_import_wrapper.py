@@ -250,6 +250,7 @@ class LazyImportWrapperRule(BaseRemediationRule):
             file_path=rel_path,
             symbol=target_sym,
             target_module=finding.target_module,
+            message=finding.message,
         )
         edits.append(primary_edit)
 
