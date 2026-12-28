@@ -279,6 +279,45 @@ def test_transformer_removes_single_module_from_multi_import():
     assert modified == "import os\nx = os.getcwd()\n"
 
 
+def test_transformer_removes_correct_dotted_alias_with_shared_root():
+    source = "import pkg.good, pkg.bad\nx = 1\n"
+
+    modified, _ = SourceCodeTransformer.remove_import(
+        Path("test.py"),
+        source,
+        target_line=1,
+        target_module="pkg.bad",
+    )
+
+    assert modified == "import pkg.good\nx = 1\n"
+
+
+def test_transformer_wraps_correct_dotted_alias_with_shared_root():
+    source = (
+        "import pkg.good, pkg.bad\n"
+        "\n"
+        "def run(value: 'pkg.bad.Type'):\n"
+        "    pass\n"
+    )
+
+    modified, _ = SourceCodeTransformer.wrap_in_type_checking(
+        Path("test.py"),
+        source,
+        target_line=1,
+        target_module="pkg.bad",
+    )
+
+    # The unrelated import must remain at module level.
+    assert "import pkg.good" in modified
+
+    # Only pkg.bad should be moved into TYPE_CHECKING.
+    assert "if TYPE_CHECKING:\n    import pkg.bad" in modified
+    assert "if TYPE_CHECKING:\n    import pkg.good" not in modified
+
+    before_guard = modified.split("if TYPE_CHECKING:", 1)[0]
+    assert "import pkg.bad" not in before_guard
+
+
 def test_transformer_handles_semicolon_lines_in_remove_and_wrap():
     assert (
         SourceCodeTransformer.remove_import(Path("test.py"), "import bad; x = 1\n", target_line=1, symbol="bad")[0]

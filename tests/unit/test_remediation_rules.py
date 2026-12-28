@@ -553,6 +553,59 @@ def test_lazy_import_wrapper_splits_multi_symbol_import(tmp_path: Path, mock_con
     assert "def run_a():\n    from sibling_mod import util_a\n    return util_a()" in proposal.diff.modified_content
 
 
+def test_lazy_import_wrapper_targets_correct_dotted_alias_with_shared_root(
+    tmp_path: Path, mock_context
+):
+    file_p = tmp_path / "pkg" / "mod.py"
+    file_p.parent.mkdir()
+
+    file_p.write_text(
+        "import pkg.good, pkg.bad\n"
+        "\n"
+        "def run():\n"
+        "    return pkg.bad.call()\n",
+        encoding="utf-8",
+    )
+
+    finding = Finding(
+        id="f_lazy_shared_root",
+        rule_name="acyclic_siblings",
+        contract_type="acyclic_siblings",
+        severity=Severity.ERROR,
+        message="Circular sibling cycle on 'pkg.bad'",
+        location=SourceLocation(
+            file_path=Path("pkg/mod.py"),
+            line=1,
+            column=0,
+        ),
+        import_chain=("pkg.mod", "pkg.bad"),
+    )
+
+    rule = LazyImportWrapperRule()
+
+    assert rule.can_remediate(finding, mock_context)
+
+    proposal = rule.evaluate(finding, mock_context)
+
+    assert proposal.fixability == FixabilityStatus.AUTOMATIC
+    assert proposal.diff is not None
+
+    modified = proposal.diff.modified_content
+
+    # pkg.good must remain at module level.
+    assert "import pkg.good" in modified
+
+    # pkg.bad must be deferred into run().
+    assert (
+        "def run():\n"
+        "    import pkg.bad\n"
+        "    return pkg.bad.call()"
+    ) in modified
+
+    # The original combined import must no longer exist.
+    assert "import pkg.good, pkg.bad" not in modified
+
+
 def test_lazy_import_wrapper_supports_class_methods(tmp_path: Path, mock_context):
     file_p = tmp_path / "pkg" / "mod.py"
     file_p.parent.mkdir()
