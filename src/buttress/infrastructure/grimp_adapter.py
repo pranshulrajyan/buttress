@@ -50,7 +50,7 @@ class GrimpAdapter:
         forward_edges: dict[str, dict[str, DependencyEdge]] = {}
 
         for src in grimp_graph.modules:
-            direct_imports = grimp_graph.find_downstream_modules(src)
+            direct_imports = grimp_graph.find_modules_directly_imported_by(src)
             if not direct_imports:
                 continue
 
