@@ -14,7 +14,7 @@ import textwrap
 import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Iterator, Optional, Sequence
 
 from buttress.domain.exceptions import SourceAnalysisError
 from buttress.remediation.conflicts import ConflictDetector
@@ -1114,6 +1114,7 @@ class SourceCodeTransformer:
     ) -> tuple[str, list[FileEdit]]:
         """Wrap an import statement into an `if TYPE_CHECKING:` guard block."""
         tree = ast.parse(source)
+
         if target_module is not None or message is not None:
             node, resolved_sym = SourceCodeTransformer.resolve_import_target(
                 tree,
@@ -1124,7 +1125,10 @@ class SourceCodeTransformer:
             )
             symbol = resolved_sym or symbol
         else:
-            node = SourceCodeTransformer.find_import_node_at_line(tree, target_line, symbol=symbol)
+            node = SourceCodeTransformer.find_import_node_at_line(
+                tree, target_line, symbol=symbol
+            )
+
         if not node:
             raise SourceTransformationError(
                 f"No matching import statement found at line {target_line}",
@@ -1134,75 +1138,145 @@ class SourceCodeTransformer:
 
         lines = source.replace("\r\n", "\n").split("\n")
         end_line = getattr(node, "end_lineno", node.lineno)
+        module_body = tree.body
 
-        # Check if TYPE_CHECKING and `from __future__ import annotations` are already imported in tree
+        # Identify the module docstring, if present.
+        module_docstring_end: Optional[int] = None
+
+        if (
+            module_body
+            and isinstance(module_body[0], ast.Expr)
+            and isinstance(module_body[0].value, ast.Constant)
+            and isinstance(module_body[0].value.value, str)
+        ):
+            module_docstring_end = getattr(
+                module_body[0], "end_lineno", module_body[0].lineno
+            )
+
+        # Only direct module-level imports count as available bindings.
+        top_level_imports = [
+            statement
+            for statement in module_body
+            if isinstance(statement, (ast.Import, ast.ImportFrom))
+        ]
+
         has_type_checking_import = False
         has_future_annotations = False
         existing_type_checking_if: Optional[ast.If] = None
         existing_tc_body_indent = "    "
 
-        for n in ast.walk(tree):
-            if isinstance(n, ast.ImportFrom) and n.module == "__future__":
-                if any(alias.name == "annotations" for alias in n.names):
+        # Detect imports only at module level.
+        for statement in module_body:
+            if (
+                isinstance(statement, ast.ImportFrom)
+                and statement.module == "__future__"
+            ):
+                if any(
+                    alias.name == "annotations"
+                    for alias in statement.names
+                ):
                     has_future_annotations = True
-            elif isinstance(n, ast.ImportFrom) and n.module == "typing":
-                if any(alias.name == "TYPE_CHECKING" for alias in n.names):
+
+            elif (
+                isinstance(statement, ast.ImportFrom)
+                and statement.module == "typing"
+            ):
+                if any(
+                    alias.name == "TYPE_CHECKING"
+                    and alias.asname in (None, "TYPE_CHECKING")
+                    for alias in statement.names
+                ):
                     has_type_checking_import = True
-            elif isinstance(n, ast.If):
+
+        # Traverse module execution scope without entering functions or classes.
+        def iter_module_scope_nodes(statement: ast.AST) -> Iterator[ast.AST]:
+            yield statement
+
+            if isinstance(
+                statement,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+            ):
+                return
+
+            for child in ast.iter_child_nodes(statement):
+                yield from iter_module_scope_nodes(child)
+
+        # Find an existing guard, including guards inside module-level
+        # try/if/with blocks, but never function or class bodies.
+        for top_level_statement in module_body:
+            for n in iter_module_scope_nodes(top_level_statement):
+                if not isinstance(n, ast.If):
+                    continue
+
                 is_tc = (
-                    (isinstance(n.test, ast.Name) and n.test.id == "TYPE_CHECKING")
-                    or (isinstance(n.test, ast.Attribute) and n.test.attr == "TYPE_CHECKING")
+                    isinstance(n.test, ast.Name)
+                    and n.test.id == "TYPE_CHECKING"
+                ) or (
+                    isinstance(n.test, ast.Attribute)
+                    and n.test.attr == "TYPE_CHECKING"
                 )
-                if is_tc:
+
+                if is_tc and n.body:
                     first_body = n.body[0]
-                    first_prefix = lines[first_body.lineno - 1][: first_body.col_offset]
-                    # Skip inline suites (`if TYPE_CHECKING: import x` or `if (...): import x`)
-                    # that do not start on their own indented line.
-                    if first_body.lineno != n.lineno and not first_prefix.strip():
+                    first_prefix = lines[first_body.lineno - 1][
+                        :first_body.col_offset
+                    ]
+
+                    # Skip inline suites.
+                    if (
+                        first_body.lineno != n.lineno
+                        and not first_prefix.strip()
+                    ):
                         existing_type_checking_if = n
                         existing_tc_body_indent = first_prefix
 
-        # 1. Compute removal / split edit for the target import
-        primary_edit, extracted_stmt, is_full_delete = SourceCodeTransformer.build_import_extraction_edit(
-            lines=lines,
-            node=node,
-            file_path=file_path,
-            symbol=symbol,
-            target_module=target_module,
-            message=message,
+        # 1. Compute removal / split edit for the target import.
+        primary_edit, extracted_stmt, is_full_delete = (
+            SourceCodeTransformer.build_import_extraction_edit(
+                lines=lines,
+                node=node,
+                file_path=file_path,
+                symbol=symbol,
+                target_module=target_module,
+                message=message,
+            )
         )
+
         edits: list[FileEdit] = [primary_edit]
 
-        # Determine insert position for `from __future__ import annotations` if absent
+        # Determine where a missing __future__ import belongs.
         insert_at = 1
+
         if not has_future_annotations:
-            body = getattr(tree, "body", [])
-            if (
-                body
-                and isinstance(body[0], ast.Expr)
-                and isinstance(body[0].value, ast.Constant)
-                and isinstance(body[0].value.value, str)
-            ):
-                doc_end = getattr(body[0], "end_lineno", body[0].lineno)
-                insert_at = doc_end + 1
+            if module_docstring_end is not None:
+                insert_at = module_docstring_end + 1
             else:
                 while insert_at <= len(lines) and (
-                    lines[insert_at - 1].startswith("#") or not lines[insert_at - 1].strip()
+                    lines[insert_at - 1].startswith("#")
+                    or not lines[insert_at - 1].strip()
                 ):
                     insert_at += 1
 
-        # 2. Insert inside existing TYPE_CHECKING block or create a new block
+        # 2. Build the extracted import statement.
         stmt_lines = extracted_stmt.splitlines() or [extracted_stmt]
-        indented_import = "\n".join("    " + ln if ln.strip() else "" for ln in stmt_lines)
+
+        indented_import = "\n".join(
+            "    " + line if line.strip() else ""
+            for line in stmt_lines
+        )
 
         if existing_type_checking_if:
             last_body_node = existing_type_checking_if.body[-1]
-            insert_line = getattr(last_body_node, "end_lineno", last_body_node.lineno)
-            # Reuse the exact leading whitespace of the existing guarded suite (spaces or tabs),
-            # not a fixed 4 spaces.
-            body_import = "\n".join(
-                existing_tc_body_indent + ln if ln.strip() else "" for ln in stmt_lines
+            insert_line = getattr(
+                last_body_node, "end_lineno", last_body_node.lineno
             )
+
+            # Preserve the exact existing indentation.
+            body_import = "\n".join(
+                existing_tc_body_indent + line if line.strip() else ""
+                for line in stmt_lines
+            )
+
             edits.append(
                 FileEdit(
                     file_path=file_path,
@@ -1214,74 +1288,126 @@ class SourceCodeTransformer:
                     original_text="",
                 )
             )
+
         else:
             tc_block = ""
+
             if not has_type_checking_import:
                 tc_block += "from typing import TYPE_CHECKING\n\n"
+
             tc_block += f"if TYPE_CHECKING:\n{indented_import}\n"
 
-            last_import_line = 1
-            for n in tree.body:
-                if isinstance(n, (ast.Import, ast.ImportFrom)):
-                    end_l = getattr(n, "end_lineno", n.lineno)
-                    if end_l > last_import_line:
-                        last_import_line = end_l
+            if not top_level_imports:
+                # No top-level imports exist. Insert after the module
+                # docstring/header, keeping __future__ before typing.
+                module_block = tc_block
 
-            if is_full_delete and last_import_line <= end_line:
-                # Removed the final/only import cleanly: replace that line slot with tc_block directly
-                at_eof = end_line >= len(lines)
-                prefix_future = ""
-                if not has_future_annotations and node.lineno == insert_at:
-                    prefix_future = "from __future__ import annotations\n\n"
+                if not has_future_annotations:
+                    module_block = (
+                        "from __future__ import annotations\n\n"
+                        + module_block
+                    )
                     has_future_annotations = True
-                elif node.lineno > insert_at:
-                    # Preceding imports/code existed before this deleted line; separate with blank line if needed
-                    prefix_future = "\n"
-                full_block = prefix_future + tc_block
-                edits[0] = FileEdit(
-                    file_path=file_path,
-                    start_line=primary_edit.start_line,
-                    start_col=primary_edit.start_col,
-                    end_line=primary_edit.end_line,
-                    end_col=primary_edit.end_col,
-                    replacement=full_block.rstrip("\n") if at_eof else full_block,
-                    original_text=primary_edit.original_text,
-                )
-            else:
+
                 edits.append(
                     FileEdit(
                         file_path=file_path,
-                        start_line=last_import_line,
-                        start_col=len(lines[last_import_line - 1]),
-                        end_line=last_import_line,
-                        end_col=len(lines[last_import_line - 1]),
-                        replacement="\n\n" + tc_block.rstrip("\n"),
+                        start_line=insert_at,
+                        start_col=0,
+                        end_line=insert_at,
+                        end_col=0,
+                        replacement=module_block,
                         original_text="",
                     )
                 )
 
-        # 3. Ensure `from __future__ import annotations` is injected cleanly when still missing
+            else:
+                last_import_line = max(
+                    getattr(statement, "end_lineno", statement.lineno)
+                    for statement in top_level_imports
+                )
+
+                if is_full_delete and last_import_line <= end_line:
+                    # Replace the deleted final import with the new block.
+                    at_eof = end_line >= len(lines)
+                    prefix_future = ""
+
+                    if (
+                        not has_future_annotations
+                        and node.lineno == insert_at
+                    ):
+                        prefix_future = (
+                            "from __future__ import annotations\n\n"
+                        )
+                        has_future_annotations = True
+
+                    elif node.lineno > insert_at:
+                        prefix_future = "\n"
+
+                    full_block = prefix_future + tc_block
+
+                    edits[0] = FileEdit(
+                        file_path=file_path,
+                        start_line=primary_edit.start_line,
+                        start_col=primary_edit.start_col,
+                        end_line=primary_edit.end_line,
+                        end_col=primary_edit.end_col,
+                        replacement=(
+                            full_block.rstrip("\n")
+                            if at_eof
+                            else full_block
+                        ),
+                        original_text=primary_edit.original_text,
+                    )
+
+                else:
+                    # Append after the existing module-level imports.
+                    edits.append(
+                        FileEdit(
+                            file_path=file_path,
+                            start_line=last_import_line,
+                            start_col=len(lines[last_import_line - 1]),
+                            end_line=last_import_line,
+                            end_col=len(lines[last_import_line - 1]),
+                            replacement="\n\n" + tc_block.rstrip("\n"),
+                            original_text="",
+                        )
+                    )
+
+        # 3. Inject __future__ annotations if still missing.
         if not has_future_annotations and insert_at <= len(lines):
-            future_prefix = "from __future__ import annotations\n\n"
+            future_prefix = (
+                "from __future__ import annotations\n\n"
+            )
+
             e0 = edits[0]
+
             e0_touches_insert = (
                 e0.start_line <= insert_at <= e0.end_line
-                and not (e0.end_line == insert_at and e0.end_col == 0)
+                and not (
+                    e0.end_line == insert_at
+                    and e0.end_col == 0
+                )
             )
-            if e0_touches_insert and e0.start_line == insert_at and e0.start_col == 0:
+
+            if (
+                e0_touches_insert
+                and e0.start_line == insert_at
+                and e0.start_col == 0
+            ):
                 if is_full_delete:
-                    # Line was fully deleted (e.g., another import exists below or existing TYPE_CHECKING block)
                     edits[0] = FileEdit(
                         file_path=e0.file_path,
                         start_line=e0.start_line,
                         start_col=0,
                         end_line=e0.end_line,
                         end_col=e0.end_col,
-                        replacement="from __future__ import annotations\n",
+                        replacement=(
+                            "from __future__ import annotations\n"
+                        ),
                         original_text=e0.original_text,
                     )
                 else:
-                    # Line was rewritten in place (multi-alias split or leading semicolon cleanup)
                     edits[0] = FileEdit(
                         file_path=e0.file_path,
                         start_line=e0.start_line,
@@ -1291,6 +1417,7 @@ class SourceCodeTransformer:
                         replacement=future_prefix + e0.replacement,
                         original_text=e0.original_text,
                     )
+
             else:
                 edits.append(
                     FileEdit(
