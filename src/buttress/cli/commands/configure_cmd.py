@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import click
+from pydantic import ValidationError
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
@@ -15,7 +17,10 @@ from buttress.application.context import ApplicationContext
 from buttress.configuration.discovery import (
     find_config_file,
 )
-from buttress.configuration.loader import load_config
+from buttress.configuration.loader import load_config, load_raw_toml
+from buttress.configuration.models import LayersContractConfig, ModuleConfig
+from buttress.domain.exceptions import ConfigurationError
+from buttress.domain.finding import Severity
 from buttress.utils.atomic_write import update_toml_transaction
 
 console = Console()
@@ -30,7 +35,7 @@ err_console = Console(stderr=True)
         case_sensitive=False,
     ),
     default="modules",
-    help="Target configuration section to configure.",
+    help="Target configuration section to inspect or configure.",
 )
 @click.option(
     "--non-interactive",
@@ -254,14 +259,156 @@ def configure_cmd(
         console.print("\n[dim]Run without --non-interactive in a terminal for interactive editing.[/dim]\n")
         return
 
-    if not sys.stdin.isatty():
+    if not _is_interactive_tty():
         console.print("\n[green]Use 'buttress sync' to automatically align declared dependencies with code imports.[/green]\n")
         return
 
-    _run_interactive_configure(config_file)
+    _run_interactive_configure(config_file, section)
 
 
-def _run_interactive_configure(config_file: Path) -> None:
+def _is_interactive_tty() -> bool:
+    """Return True when standard input is attached to an interactive terminal."""
+    return bool(sys.stdin.isatty())
+
+
+def _extract_target_section(
+    raw: dict[str, Any],
+    config_file: Path,
+    *,
+    create: bool = False,
+) -> dict[str, Any]:
+    """Return the Buttress configuration table from raw TOML data."""
+    if config_file.name != "pyproject.toml":
+        return raw
+
+    tool_section = raw.setdefault("tool", {}) if create else raw.get("tool", {})
+    if not isinstance(tool_section, dict):
+        raise ConfigurationError(
+            f"[tool] in '{config_file}' must be a TOML table.",
+            resource=str(config_file),
+        )
+
+    buttress_section = tool_section.setdefault("buttress", {}) if create else tool_section.get("buttress", {})
+    if not isinstance(buttress_section, dict):
+        raise ConfigurationError(
+            f"[tool.buttress] in '{config_file}' must be a TOML table.",
+            resource=str(config_file),
+        )
+    return buttress_section
+
+
+def _load_target_section(config_file: Path) -> dict[str, Any]:
+    """Load the Buttress configuration table from disk."""
+    raw = load_raw_toml(config_file)
+    return _extract_target_section(raw, config_file, create=False)
+
+
+def _extract_list_field(target: dict[str, Any], key: str, config_file: Path) -> list[Any]:
+    """Return a TOML array field from target, failing loudly on non-list values."""
+    value = target.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigurationError(
+            f"'{key}' in '{config_file}' must be a TOML array.",
+            resource=str(config_file),
+            remediation=f"Define '{key}' as a list of tables instead of a scalar or table.",
+        )
+    return value
+
+
+def _parse_csv(raw_value: str) -> list[str]:
+    """Parse a comma-separated string into stripped non-empty items."""
+    return [item.strip() for item in raw_value.split(",") if item.strip()]
+
+
+def _format_layers_csv(layers: list[Any]) -> str:
+    """Format 1D layers (including sibling lists) as a prompt default string."""
+    parts: list[str] = []
+    for item in layers:
+        if isinstance(item, list):
+            parts.append(" | ".join(str(sub) for sub in item))
+        else:
+            parts.append(str(item))
+    return ", ".join(parts)
+
+
+def _parse_layers_csv(raw_value: str) -> list[str | list[str]]:
+    """Parse comma-separated layers, preserving sibling groups written as 'a | b'."""
+    parsed: list[str | list[str]] = []
+    for chunk in raw_value.split(","):
+        entry = chunk.strip()
+        if not entry:
+            continue
+        if "|" in entry:
+            raw_siblings = [s.strip() for s in entry.split("|")]
+            if any(not s for s in raw_siblings):
+                raise ValueError(f"Empty module name in sibling layer group '{entry}'.")
+            parsed.append(raw_siblings if len(raw_siblings) > 1 else raw_siblings[0])
+        else:
+            parsed.append(entry)
+    return parsed
+
+
+def _flatten_layer_names(layers: list[str | list[str]]) -> list[str]:
+    """Flatten single and sibling layer entries for duplicate checking."""
+    names: list[str] = []
+    for item in layers:
+        if isinstance(item, list):
+            names.extend(item)
+        else:
+            names.append(item)
+    return names
+
+
+def _check_layers_contract_editable(existing: dict[str, Any] | None, contract_name: str, config_file: Path) -> None:
+    """Ensure an existing contract can be safely edited by the 1D layers editor."""
+    if existing is not None and existing.get("type") != "layers":
+        err_console.print(
+            f"[bold red]Error:[/bold red] Contract '{escape(contract_name)}' already exists "
+            f"with type '{escape(str(existing.get('type')))}', not 'layers'."
+        )
+        raise click.exceptions.Exit(1)
+
+    if existing is not None and "dimensions" in existing and not existing.get("layers"):
+        err_console.print(
+            f"[bold red]Error:[/bold red] Contract '{escape(contract_name)}' is a multi-dimensional layer contract. "
+            f"Edit [contracts.dimensions] in {escape(config_file.name)} directly."
+        )
+        raise click.exceptions.Exit(1)
+
+
+def _run_interactive_configure(config_file: Path, section: str = "modules") -> None:
+    """Dispatch interactive configuration editing for the selected section."""
+    normalized = section.lower()
+
+    if normalized in ("modules", "policies"):
+        _configure_modules_interactive(config_file)
+    elif normalized == "layers":
+        _configure_layers_interactive(config_file)
+    elif normalized == "interfaces":
+        _configure_interfaces_interactive(config_file)
+    elif normalized == "contracts":
+        console.print(
+            "[yellow]The 'contracts' overview is display-only in 'buttress configure'.[/yellow]\n"
+            "[dim]Use 'buttress configure --section layers' to edit layer contracts, "
+            "'buttress contracts list' / 'buttress contracts audit' to inspect contracts, "
+            f"or edit {config_file.name} directly.[/dim]\n"
+        )
+    elif normalized == "forbidden":
+        console.print(
+            "[yellow]The 'forbidden' section is display-only in 'buttress configure'.[/yellow]\n"
+            f"[dim]Edit [[contracts]] with type = \"forbidden\" in {config_file.name}, "
+            "or use 'buttress mod <path> --cannot-depend-on <target>' for module-level rules.[/dim]\n"
+        )
+    elif normalized == "dimensions":
+        console.print(
+            "[yellow]The 'dimensions' section is display-only in 'buttress configure'.[/yellow]\n"
+            f"[dim]Edit [contracts.dimensions] in {config_file.name} directly.[/dim]\n"
+        )
+
+
+def _configure_modules_interactive(config_file: Path) -> None:
     """Interactive prompt workflow for adding or updating module policies."""
     if not Confirm.ask("\nWould you like to add or update a module boundary policy?", default=False):
         console.print("\n[green]Use 'buttress sync' to automatically align declared dependencies with code imports.[/green]\n")
@@ -272,26 +419,229 @@ def _run_interactive_configure(config_file: Path) -> None:
         console.print("[yellow]Aborted: empty module path.[/yellow]")
         return
 
-    raw_depends = Prompt.ask("Allowed depends_on (comma-separated, leave blank for none)", default="")
-    depends_on = [s.strip() for s in raw_depends.split(",") if s.strip()]
-    raw_forbidden = Prompt.ask("Forbidden cannot_depend_on (comma-separated, leave blank for none)", default="")
-    cannot_depend = [s.strip() for s in raw_forbidden.split(",") if s.strip()]
+    target_data = _load_target_section(config_file)
+    existing_modules = [m for m in _extract_list_field(target_data, "modules", config_file) if isinstance(m, dict)]
+    existing = next((m for m in existing_modules if m.get("path") == mod_path), None)
+
+    curr_depends = ", ".join(str(x) for x in existing.get("depends_on", [])) if existing else ""
+    curr_cannot = ", ".join(str(x) for x in existing.get("cannot_depend_on", [])) if existing else ""
+
+    raw_depends = Prompt.ask("Allowed depends_on (comma-separated, leave blank for none)", default=curr_depends)
+    depends_on = _parse_csv(raw_depends)
+    raw_forbidden = Prompt.ask("Forbidden cannot_depend_on (comma-separated, leave blank for none)", default=curr_cannot)
+    cannot_depend = _parse_csv(raw_forbidden)
+
+    conflict = set(depends_on).intersection(set(cannot_depend))
+    if conflict:
+        err_console.print(
+            f"[bold red]Configuration Conflict:[/bold red] Dependencies {escape(str(sorted(conflict)))} "
+            "cannot be in both 'depends_on' and 'cannot_depend_on'."
+        )
+        raise click.exceptions.Exit(1)
+
+    preview: dict[str, Any] = dict(existing) if existing else {}
+    preview["path"] = mod_path
+    preview["depends_on"] = depends_on
+    preview["cannot_depend_on"] = cannot_depend
+    try:
+        ModuleConfig.model_validate(preview)
+    except ValidationError as exc:
+        err_console.print(f"[bold red]Validation Error:[/bold red] {escape(str(exc))}")
+        raise click.exceptions.Exit(1) from exc
 
     def _apply(raw: dict[str, Any]) -> None:
-        is_pyproject = config_file.name == "pyproject.toml"
-        target = raw.setdefault("tool", {}).setdefault("buttress", {}) if is_pyproject else raw
-        mods: list[dict[str, Any]] = [
-            m for m in target.get("modules", []) if not (isinstance(m, dict) and m.get("path") == mod_path)
-        ]
-        mods.append(
-            {
-                "path": mod_path,
-                "depends_on": depends_on,
-                "cannot_depend_on": cannot_depend,
-            }
+        target = _extract_target_section(raw, config_file, create=True)
+        current_items = _extract_list_field(target, "modules", config_file)
+        current_existing = next(
+            (m for m in current_items if isinstance(m, dict) and m.get("path") == mod_path),
+            None,
         )
+        merged: dict[str, Any] = dict(current_existing) if current_existing else {}
+        merged["path"] = mod_path
+        merged["depends_on"] = depends_on
+        merged["cannot_depend_on"] = cannot_depend
+        ModuleConfig.model_validate(merged)
+        mods: list[Any] = [
+            m for m in current_items if not (isinstance(m, dict) and m.get("path") == mod_path)
+        ]
+        mods.append(merged)
         target["modules"] = mods
 
     update_toml_transaction(config_file, _apply)
-    console.print(f"[bold green]✓ Saved module policy '{mod_path}' to {config_file.name}.[/bold green]\n")
+    console.print(
+        f"[bold green]✓ Saved module policy '{escape(mod_path)}' to {escape(config_file.name)}.[/bold green]\n"
+    )
+
+
+def _configure_layers_interactive(config_file: Path) -> None:
+    """Interactive prompt workflow for adding or updating a 1D layer contract."""
+    if not Confirm.ask("\nWould you like to add or update a layer contract?", default=False):
+        console.print(f"\n[dim]Edit [[contracts]] in {config_file.name} directly for advanced layer options.[/dim]\n")
+        return
+
+    contract_name = Prompt.ask("Layer contract name (e.g. architecture_layers)").strip()
+    if not contract_name:
+        console.print("[yellow]Aborted: empty contract name.[/yellow]")
+        return
+
+    target_data = _load_target_section(config_file)
+    existing_contracts = [c for c in _extract_list_field(target_data, "contracts", config_file) if isinstance(c, dict)]
+    existing = next((c for c in existing_contracts if c.get("name") == contract_name), None)
+    _check_layers_contract_editable(existing, contract_name, config_file)
+
+    curr_layers = _format_layers_csv(existing.get("layers", [])) if existing else ""
+    curr_containers = ", ".join(str(x) for x in existing.get("containers", [])) if existing else ""
+    curr_closed = bool(existing.get("closed", False)) if existing else False
+    curr_severity = str(existing.get("severity", Severity.ERROR.value)).lower() if existing else Severity.ERROR.value
+    severity_choices = [s.value for s in Severity]
+    if curr_severity not in severity_choices:
+        curr_severity = Severity.ERROR.value
+
+    raw_layers = Prompt.ask(
+        "Layers from top to bottom (comma-separated, use 'a | b' for siblings, at least 2)",
+        default=curr_layers,
+    )
+    try:
+        layers_list = _parse_layers_csv(raw_layers)
+    except ValueError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        raise click.exceptions.Exit(1) from exc
+    if len(layers_list) < 2:
+        err_console.print("[bold red]Error:[/bold red] A layer contract must define at least 2 layers.")
+        raise click.exceptions.Exit(1)
+    flat_names = _flatten_layer_names(layers_list)
+    if len(flat_names) != len(set(flat_names)):
+        err_console.print(
+            f"[bold red]Error:[/bold red] Duplicate layer names are not allowed: {escape(str(flat_names))}"
+        )
+        raise click.exceptions.Exit(1)
+
+    raw_containers = Prompt.ask("Containers (comma-separated, leave blank for project root)", default=curr_containers)
+    containers = _parse_csv(raw_containers)
+    closed = Confirm.ask("Enforce closed layers (only adjacent lower layer imports allowed)?", default=curr_closed)
+    severity = Prompt.ask("Severity", choices=severity_choices, default=curr_severity)
+
+    preview: dict[str, Any] = dict(existing) if existing else {}
+    preview["name"] = contract_name
+    preview["type"] = "layers"
+    preview["layers"] = layers_list
+    if containers:
+        preview["containers"] = containers
+    else:
+        preview.pop("containers", None)
+    preview["closed"] = closed
+    preview["severity"] = severity
+
+    try:
+        LayersContractConfig.model_validate(preview)
+    except ValidationError as exc:
+        err_console.print(f"[bold red]Validation Error:[/bold red] {escape(str(exc))}")
+        raise click.exceptions.Exit(1) from exc
+
+    def _apply(raw: dict[str, Any]) -> None:
+        target = _extract_target_section(raw, config_file, create=True)
+        current_items = _extract_list_field(target, "contracts", config_file)
+        current_existing = next(
+            (c for c in current_items if isinstance(c, dict) and c.get("name") == contract_name),
+            None,
+        )
+        _check_layers_contract_editable(current_existing, contract_name, config_file)
+        merged: dict[str, Any] = dict(current_existing) if current_existing else {}
+        merged["name"] = contract_name
+        merged["type"] = "layers"
+        merged["layers"] = layers_list
+        if containers:
+            merged["containers"] = containers
+        else:
+            merged.pop("containers", None)
+        merged["closed"] = closed
+        merged["severity"] = severity
+        LayersContractConfig.model_validate(merged)
+        contracts: list[Any] = [
+            c for c in current_items if not (isinstance(c, dict) and c.get("name") == contract_name)
+        ]
+        contracts.append(merged)
+        target["contracts"] = contracts
+
+    update_toml_transaction(config_file, _apply)
+    console.print(
+        f"[bold green]✓ Saved layer contract '{escape(contract_name)}' to {escape(config_file.name)}.[/bold green]\n"
+    )
+
+
+def _configure_interfaces_interactive(config_file: Path) -> None:
+    """Interactive prompt workflow for editing a module's public interface."""
+    if not Confirm.ask("\nWould you like to configure a module's public interface?", default=False):
+        console.print("\n[green]Use 'buttress mod <path> -p <symbol>' to configure public interfaces non-interactively.[/green]\n")
+        return
+
+    mod_path = Prompt.ask("Module path (e.g. myapp.services)").strip()
+    if not mod_path:
+        console.print("[yellow]Aborted: empty module path.[/yellow]")
+        return
+
+    target_data = _load_target_section(config_file)
+    existing_modules = [m for m in _extract_list_field(target_data, "modules", config_file) if isinstance(m, dict)]
+    existing = next((m for m in existing_modules if m.get("path") == mod_path), None)
+
+    curr_pub = (
+        ", ".join(str(s) for s in existing.get("public_interface", []))
+        if existing and existing.get("public_interface")
+        else ""
+    )
+    curr_excl = bool(existing.get("exclusive_interface", True)) if existing else True
+
+    raw_pub = Prompt.ask("Exposed public symbols (comma-separated, leave blank for all public symbols)", default=curr_pub)
+    pub_symbols = _parse_csv(raw_pub)
+
+    exclusive = (
+        Confirm.ask(
+            "Enforce exclusive public interface (unlisted symbols are private)?",
+            default=curr_excl,
+        )
+        if pub_symbols
+        else False
+    )
+
+    preview: dict[str, Any] = dict(existing) if existing else {}
+    preview["path"] = mod_path
+    if pub_symbols:
+        preview["public_interface"] = pub_symbols
+        preview["exclusive_interface"] = exclusive
+    else:
+        preview.pop("public_interface", None)
+        preview["exclusive_interface"] = False
+
+    try:
+        ModuleConfig.model_validate(preview)
+    except ValidationError as exc:
+        err_console.print(f"[bold red]Validation Error:[/bold red] {escape(str(exc))}")
+        raise click.exceptions.Exit(1) from exc
+
+    def _apply(raw: dict[str, Any]) -> None:
+        target = _extract_target_section(raw, config_file, create=True)
+        current_items = _extract_list_field(target, "modules", config_file)
+        current_existing = next(
+            (m for m in current_items if isinstance(m, dict) and m.get("path") == mod_path),
+            None,
+        )
+        merged: dict[str, Any] = dict(current_existing) if current_existing else {}
+        merged["path"] = mod_path
+        if pub_symbols:
+            merged["public_interface"] = pub_symbols
+            merged["exclusive_interface"] = exclusive
+        else:
+            merged.pop("public_interface", None)
+            merged["exclusive_interface"] = False
+        ModuleConfig.model_validate(merged)
+        mods: list[Any] = [
+            m for m in current_items if not (isinstance(m, dict) and m.get("path") == mod_path)
+        ]
+        mods.append(merged)
+        target["modules"] = mods
+
+    update_toml_transaction(config_file, _apply)
+    console.print(
+        f"[bold green]✓ Saved public interface for '{escape(mod_path)}' to {escape(config_file.name)}.[/bold green]\n"
+    )
 

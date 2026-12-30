@@ -177,11 +177,11 @@ class LayersContract(BaseContract):
         # 1. Evaluate multi-dimensional planes if defined
         if self.dimension_defs:
             for dim in self.dimension_defs:
-                self._evaluate_dimension(dim, graph, all_nodes, findings)
+                self._evaluate_layers(dim, graph, all_nodes, findings)
 
         # 2. Evaluate standard 1D layer hierarchy if layers are defined
         if self.layer_defs:
-            self._evaluate_1d_layers(graph, all_nodes, findings)
+            self._evaluate_layers(self, graph, all_nodes, findings)
 
         # 3. Append unmatched ignore findings
         unmatched_findings = create_unmatched_ignore_findings(
@@ -275,248 +275,115 @@ class LayersContract(BaseContract):
                 )
             )
 
-    def _evaluate_dimension(
+    def _evaluate_layers(
         self,
-        dim: DimensionDefinition,
+        plane: LayersContract | DimensionDefinition,
         graph: DependencyGraph,
         all_nodes: Set[str],
         findings: List[Finding],
     ) -> None:
-        """Evaluate architectural constraints within a single orthogonal dimension."""
-        container_list = list(dim.containers) if dim.containers else [""]
+        """Check one hierarchy, including edges between its containers."""
+        dimension = plane.name if isinstance(plane, DimensionDefinition) else None
+        scope = f" in dimension '{dimension}'" if dimension is not None else ""
+        id_prefix = f"{dimension}_" if dimension is not None else ""
         node_to_idx: dict[str, int] = {}
+        specificity: dict[str, tuple[int, int]] = {}
+        node_container: dict[str, str] = {}
+        active: dict[str, set[int]] = {}
 
-        for container in container_list:
+        for container in plane.containers or ("",):
             prefix = f"{container}." if container else ""
-
-            # Check optional layer existence
-            for l_def in dim.layer_defs:
-                for mod_stem in l_def.modules:
-                    full_name = f"{prefix}{mod_stem}"
-                    matched = expand_module_patterns([full_name], all_nodes)
-                    if not matched and mod_stem not in dim.optional_layers:
-                        fp = compute_finding_fingerprint(
-                            rule_name=self.name,
-                            contract_type=self.contract_type,
-                            source_module=full_name,
-                        )
+            active[container] = set()
+            for layer in plane.layer_defs:
+                for stem in layer.modules:
+                    pattern = f"{prefix}{stem}"
+                    matched = expand_module_patterns([pattern], all_nodes)
+                    if matched or stem not in plane.optional_layers:
+                        active[container].add(layer.index)
+                    if not matched and stem not in plane.optional_layers:
                         findings.append(
                             Finding(
-                                id=f"missing_layer_{dim.name}_{full_name}",
+                                id=f"missing_layer_{id_prefix}{pattern}",
                                 rule_name=self.name,
                                 contract_type=self.contract_type,
                                 severity=self.severity,
-                                message=f"Required layer module '{full_name}' in dimension '{dim.name}' was not found in the project.",
-                                guidance=f"Create the layer module or mark it as an optional layer in dimension '{dim.name}'.",
-                                fingerprint=fp,
+                                message=f"Required layer module '{pattern}'{scope} was not found in the project.",
+                                guidance=f"Create the layer module or mark it as an optional layer{scope}.",
+                                fingerprint=compute_finding_fingerprint(
+                                    rule_name=self.name,
+                                    contract_type=self.contract_type,
+                                    source_module=pattern,
+                                ),
                             )
                         )
-                    for n in matched:
-                        node_to_idx[n] = l_def.index
 
-            # Check exhaustive coverage within this container
-            if dim.exhaustive:
+                    # Prefer longer literal package prefixes, then narrower globs.
+                    rank = (len(pattern.partition("*")[0].rstrip(".")), -pattern.count("*"))
+                    for node in matched:
+                        if node not in specificity or rank > specificity[node]:
+                            specificity[node] = rank
+                            node_to_idx[node] = layer.index
+                            node_container[node] = container
+
+            if plane.exhaustive:
                 self._collect_exhaustive_findings(
                     container=container,
                     all_nodes=all_nodes,
                     assigned_nodes=node_to_idx,
-                    exhaustive_ignores=dim.exhaustive_ignores,
+                    exhaustive_ignores=plane.exhaustive_ignores,
                     graph=graph,
                     findings=findings,
-                    dimension_name=dim.name,
+                    dimension_name=dimension,
                 )
 
-        # Evaluate dependency directions between layers in this dimension across all mapped modules
-        for src_node, src_idx in node_to_idx.items():
-            dependencies = graph.direct_dependencies(src_node)
-            for tgt_node in sorted(dependencies):
-                tgt_idx = node_to_idx.get(tgt_node)
-                if tgt_idx is None:
+        for src, src_idx in sorted(node_to_idx.items()):
+            for tgt in sorted(graph.direct_dependencies(src)):
+                tgt_idx = node_to_idx.get(tgt)
+                if tgt_idx is None or matches_any_ignore_rule(src, tgt, self.ignore_rules):
                     continue
 
-                # Check ignore rules
-                if matches_any_ignore_rule(src_node, tgt_node, self.ignore_rules):
-                    continue
-
-                src_layer_def = dim.layer_defs[src_idx]
-                tgt_layer_def = dim.layer_defs[tgt_idx]
-                edge = graph.get_edge(src_node, tgt_node)
-                loc = edge.sites[0].location if edge and edge.sites else None
-
-                # Upward import: tgt_idx < src_idx
+                src_name = plane.layer_defs[src_idx].display_name
+                tgt_name = plane.layer_defs[tgt_idx].display_name
                 if tgt_idx < src_idx:
-                    fp = compute_finding_fingerprint(
+                    kind = "upward"
+                    message = (
+                        f"Layer breach{scope}: lower layer module '{src}' ({src_name}) "
+                        f"illegally imports from higher layer '{tgt}' ({tgt_name})."
+                    )
+                    guidance = f"Dependencies{scope} must flow downward only: {tgt_name} -> {src_name}."
+                elif plane.closed and any(
+                    idx in active[node_container[src]] for idx in range(src_idx + 1, tgt_idx)
+                ):
+                    kind = "closed"
+                    message = (
+                        f"Closed layer breach{scope}: module '{src}' ({src_name}) jumps over "
+                        f"intermediate layers to import '{tgt}' ({tgt_name}). "
+                        "Imports allowed only to adjacent lower layer."
+                    )
+                    guidance = "In a closed layer architecture, imports may only target the immediately adjacent lower layer."
+                else:
+                    continue
+
+                edge = graph.get_edge(src, tgt)
+                loc = edge.sites[0].location if edge and edge.sites else None
+                findings.append(
+                    Finding(
+                        id=f"layer_{kind}_{id_prefix}{src}_{tgt}",
                         rule_name=self.name,
                         contract_type=self.contract_type,
-                        source_module=src_node,
-                        target_module=tgt_node,
-                        relative_file_path=loc.file_path.as_posix() if loc else None,
-                    )
-                    findings.append(
-                        Finding(
-                            id=f"layer_upward_{dim.name}_{src_node}_{tgt_node}",
+                        severity=self.severity,
+                        message=message,
+                        location=loc,
+                        import_chain=(src, tgt),
+                        guidance=self.guidance or guidance,
+                        rationale=self.rationale,
+                        team_owner=self.team_owner,
+                        fingerprint=compute_finding_fingerprint(
                             rule_name=self.name,
                             contract_type=self.contract_type,
-                            severity=self.severity,
-                            message=f"Layer breach in dimension '{dim.name}': lower layer module '{src_node}' ({src_layer_def.display_name}) illegally imports from higher layer '{tgt_node}' ({tgt_layer_def.display_name}).",
-                            location=loc,
-                            import_chain=(src_node, tgt_node),
-                            guidance=self.guidance or f"Dependencies in dimension '{dim.name}' must flow downward only: {tgt_layer_def.display_name} -> {src_layer_def.display_name}.",
-                            rationale=self.rationale,
-                            team_owner=self.team_owner,
-                            fingerprint=fp,
-                        )
+                            source_module=src,
+                            target_module=tgt,
+                            relative_file_path=loc.file_path.as_posix() if loc else None,
+                        ),
                     )
-
-                # Same-layer imports (tgt_idx == src_idx) are permitted within the same architectural layer
-                elif tgt_idx == src_idx:
-                    pass
-
-                # Closed layer breach: jumping over intermediate layer
-                elif dim.closed and tgt_idx > src_idx + 1:
-                    fp = compute_finding_fingerprint(
-                        rule_name=self.name,
-                        contract_type=self.contract_type,
-                        source_module=src_node,
-                        target_module=tgt_node,
-                        relative_file_path=loc.file_path.as_posix() if loc else None,
-                    )
-                    findings.append(
-                        Finding(
-                            id=f"layer_closed_{dim.name}_{src_node}_{tgt_node}",
-                            rule_name=self.name,
-                            contract_type=self.contract_type,
-                            severity=self.severity,
-                            message=f"Closed layer breach in dimension '{dim.name}': module '{src_node}' ({src_layer_def.display_name}) jumps over intermediate layers to import '{tgt_node}' ({tgt_layer_def.display_name}). Imports allowed only to adjacent lower layer.",
-                            location=loc,
-                            import_chain=(src_node, tgt_node),
-                            guidance=self.guidance or "In a closed layer architecture, imports may only target the immediately adjacent lower layer.",
-                            rationale=self.rationale,
-                            team_owner=self.team_owner,
-                            fingerprint=fp,
-                        )
-                    )
-
-    def _evaluate_1d_layers(
-        self,
-        graph: DependencyGraph,
-        all_nodes: Set[str],
-        findings: List[Finding],
-    ) -> None:
-        """Evaluate standard 1D layer hierarchy."""
-        container_list = list(self.containers) if self.containers else [""]
-
-        for container in container_list:
-            prefix = f"{container}." if container else ""
-
-            # Check optional layers existence if requested
-            for l_def in self.layer_defs:
-                for mod_stem in l_def.modules:
-                    full_name = f"{prefix}{mod_stem}"
-                    matched = expand_module_patterns([full_name], all_nodes)
-                    if not matched and mod_stem not in self.optional_layers:
-                        fp = compute_finding_fingerprint(
-                            rule_name=self.name,
-                            contract_type=self.contract_type,
-                            source_module=full_name,
-                        )
-                        findings.append(
-                            Finding(
-                                id=f"missing_layer_{full_name}",
-                                rule_name=self.name,
-                                contract_type=self.contract_type,
-                                severity=self.severity,
-                                message=f"Required layer module '{full_name}' was not found in the project.",
-                                guidance="Create the layer module or mark it as an optional layer.",
-                                fingerprint=fp,
-                            )
-                        )
-
-            # Map active nodes to their assigned layer index
-            node_to_layer_index: dict[str, int] = {}
-            for l_def in self.layer_defs:
-                for mod_stem in l_def.modules:
-                    full_pattern = f"{prefix}{mod_stem}"
-                    matched_nodes = expand_module_patterns([full_pattern], all_nodes)
-                    for n in matched_nodes:
-                        node_to_layer_index[n] = l_def.index
-
-            # Check exhaustive coverage within container
-            if self.exhaustive:
-                self._collect_exhaustive_findings(
-                    container=container,
-                    all_nodes=all_nodes,
-                    assigned_nodes=node_to_layer_index,
-                    exhaustive_ignores=self.exhaustive_ignores,
-                    graph=graph,
-                    findings=findings,
                 )
-
-            # Evaluate dependency directions between layers
-            for src_node, src_idx in node_to_layer_index.items():
-                dependencies = graph.direct_dependencies(src_node)
-                for tgt_node in sorted(dependencies):
-                    tgt_idx = node_to_layer_index.get(tgt_node)
-                    if tgt_idx is None:
-                        continue
-
-                    # Check if ignored
-                    if matches_any_ignore_rule(src_node, tgt_node, self.ignore_rules):
-                        continue
-
-                    src_layer_def = self.layer_defs[src_idx]
-                    tgt_layer_def = self.layer_defs[tgt_idx]
-                    edge = graph.get_edge(src_node, tgt_node)
-                    loc = edge.sites[0].location if edge and edge.sites else None
-
-                    if tgt_idx == src_idx:
-                        # Intra-layer imports within the same layer are permitted
-                        pass
-                    elif tgt_idx < src_idx:
-                        # Upward import: tgt_idx < src_idx
-                        fp = compute_finding_fingerprint(
-                            rule_name=self.name,
-                            contract_type=self.contract_type,
-                            source_module=src_node,
-                            target_module=tgt_node,
-                            relative_file_path=loc.file_path.as_posix() if loc else None,
-                        )
-                        findings.append(
-                            Finding(
-                                id=f"layer_upward_{src_node}_{tgt_node}",
-                                rule_name=self.name,
-                                contract_type=self.contract_type,
-                                severity=self.severity,
-                                message=f"Layer breach: lower layer module '{src_node}' ({src_layer_def.display_name}) illegally imports from higher layer '{tgt_node}' ({tgt_layer_def.display_name}).",
-                                location=loc,
-                                import_chain=(src_node, tgt_node),
-                                guidance=self.guidance or f"Dependencies must flow downward only: {tgt_layer_def.display_name} -> {src_layer_def.display_name}.",
-                                rationale=self.rationale,
-                                team_owner=self.team_owner,
-                                fingerprint=fp,
-                            )
-                        )
-                    elif self.closed and tgt_idx > src_idx + 1:
-                        # Closed layer breach: skipping intermediate layer
-                        fp = compute_finding_fingerprint(
-                            rule_name=self.name,
-                            contract_type=self.contract_type,
-                            source_module=src_node,
-                            target_module=tgt_node,
-                            relative_file_path=loc.file_path.as_posix() if loc else None,
-                        )
-                        findings.append(
-                            Finding(
-                                id=f"layer_closed_{src_node}_{tgt_node}",
-                                rule_name=self.name,
-                                contract_type=self.contract_type,
-                                severity=self.severity,
-                                message=f"Closed layer breach: module '{src_node}' ({src_layer_def.display_name}) jumps over intermediate layers to import '{tgt_node}' ({tgt_layer_def.display_name}). Imports allowed only to adjacent lower layer.",
-                                location=loc,
-                                import_chain=(src_node, tgt_node),
-                                guidance=self.guidance or "In a closed layer architecture, imports may only target the immediately adjacent lower layer.",
-                                rationale=self.rationale,
-                                team_owner=self.team_owner,
-                                fingerprint=fp,
-                            )
-                        )

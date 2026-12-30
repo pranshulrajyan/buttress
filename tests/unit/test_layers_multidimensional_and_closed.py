@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from buttress.contracts.layers import LayersContract
 from buttress.domain.graph import DependencyGraph
 from buttress.domain.import_statement import ImportKind, ImportStatement
@@ -212,3 +214,68 @@ class TestLayersMultidimensionalAndClosed:
             "unassigned_layer_core_tier_myapp.core.rogue",
             "unassigned_layer_core_tier_myapp.extra",
         ]
+
+
+@pytest.fixture(params=["standard", "dimension"])
+def layered(request):
+    def build(**options):
+        if request.param == "dimension":
+            return LayersContract("tiers", dimensions={"technical": options})
+        return LayersContract("tiers", **options)
+
+    return build
+
+
+def test_closed_skips_only_absent_optional_tiers_per_container(layered):
+    graph = DependencyGraph.from_import_statements(
+        [_make_stmt(f"{p}.api", f"{p}.domain") for p in ("a", "b")],
+        extra_nodes={"b.worker"},
+    )
+    result = layered(
+        containers=["a", "b"],
+        layers=["api", ["service", "worker"], "storage", "domain"],
+        optional_layers=["worker", "service", "storage"],
+        closed=True,
+    ).evaluate(graph)
+    assert [f.import_chain for f in result.findings] == [("b.api", "b.domain")]
+
+
+def test_missing_required_tier_still_blocks_closed_jump(layered):
+    graph = DependencyGraph.from_import_statements([_make_stmt("api", "domain")])
+    result = layered(layers=["api", "service", "domain"], closed=True).evaluate(graph)
+    assert [f.id.split("_")[0] for f in result.findings] == ["missing", "layer"]
+    assert result.findings[1].id.startswith("layer_closed_")
+
+
+@pytest.mark.parametrize("parent", ["app.api", "app.*"])
+@pytest.mark.parametrize("specific_first", [True, False])
+def test_specific_layer_wins_over_parent(layered, parent, specific_first):
+    child = "app.api.internal"
+    nodes = ["app.api", child + ".handler"]
+    layers = [parent, child]
+    if specific_first:
+        layers.reverse()
+        nodes.reverse()
+    high, low = nodes
+    graph = DependencyGraph.from_import_statements([_make_stmt(high, low), _make_stmt(low, high)])
+    result = layered(layers=layers).evaluate(graph)
+    assert [f.import_chain for f in result.findings] == [(low, high)]
+
+
+def test_cross_container_upward_import_is_checked(layered):
+    graph = DependencyGraph.from_import_statements(
+        [_make_stmt("p1.domain", "p2.api"), _make_stmt("p2.api", "p1.domain")],
+        extra_nodes={"p1.api", "p2.domain"},
+    )
+    result = layered(layers=["api", "domain"], containers=["p1", "p2"]).evaluate(graph)
+    assert [f.import_chain for f in result.findings] == [("p1.domain", "p2.api")]
+
+
+def test_layer_findings_sorted_by_source_then_target(layered):
+    graph = DependencyGraph.from_import_statements(
+        [_make_stmt(src, tgt) for src in ("z", "a", "m") for tgt in ("y", "b")]
+    )
+    result = layered(layers=[["y", "b"], ["z", "a", "m"]]).evaluate(graph)
+    assert [f.import_chain for f in result.findings] == [
+        (src, tgt) for src in ("a", "m", "z") for tgt in ("b", "y")
+    ]

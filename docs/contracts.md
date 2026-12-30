@@ -82,7 +82,8 @@ optional_layers = ["web"]
 Notes on advanced `layers` options:
 - `closed = true`: Prevents skipping layers, so a module may only import from its own layer or the one immediately below, unless exempted.
 - `exhaustive = true`: Flags subpackages inside `containers` that are missing from the declared `layers` list.
-- `optional_layers`: Layers allowed to be absent in one or more containers.
+- `optional_layers`: In closed mode, a tier is skipped only if all its members are optional and absent from the importing module's container.
+- Both standard layers and dimensions check imports across configured containers. More specific package paths take precedence over their parents.
 - `exhaustive_ignores`: Exact module names, container-relative names, package prefixes, or glob patterns (`*`) exempted from exhaustive layer checks.
 - `dimensions`: Multi-dimensional layer planes, either as a mapping of dimension names to layer lists (or per-dimension option tables modeled by `DimensionOptionsConfig`) or as a list of `DimensionConfig` tables with explicit non-empty `name`, `layers`, and optional `containers`, `optional_layers`, `exhaustive`, `exhaustive_ignores`, and `closed`. A `dimensions`-only contract does not need top-level `layers`. Sibling layers that share a tier are nested lists, for example `layers = ["web", ["services", "workers"], "domain"]`.
 - Backend semantic validation (`src/buttress/configuration/validator.py`) requires explicit non-empty `name` strings on list-form dimensions, normalizes whitespace before duplicate checks across layers, string lists, and dimension names, and scopes `ignore_imports` / `unmatched_ignore_severity` validation to contract types that support them (`forbidden`, `protected`, `layers`, `independence`, `acyclic_siblings`, `module_policy`, `public_interface`, `custom`, `declarative`).
