@@ -68,7 +68,7 @@ def to_posix_path(path: Path | str) -> str:
         # Strip redundant consecutive slashes while preserving UNC prefixes.
         parts = [p for p in posix_str.split("/") if p]
 
-        if posix_str.startswith("//"):
+        if posix_str.startswith("//") and not posix_str.startswith("///"):
             prefix = "//"
         elif posix_str.startswith("/"):
             prefix = "/"

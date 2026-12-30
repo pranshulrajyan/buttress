@@ -287,6 +287,7 @@ def test_path_utils_normalizer() -> None:
     assert to_posix_path(r"\\server\share\file.py") == "//server/share/file.py"
     assert to_posix_path("//server//share///file.py") == "//server/share/file.py"
     assert to_posix_path("/usr//local/bin") == "/usr/local/bin"
+    assert to_posix_path("///usr//local/bin") == "/usr/local/bin"
 
     # path_to_module_id
     src_root = Path("src")
