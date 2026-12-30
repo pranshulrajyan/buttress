@@ -65,9 +65,16 @@ def to_posix_path(path: Path | str) -> str:
     if isinstance(path, str):
         # Replace backslashes
         posix_str = path.replace("\\", "/")
-        # Strip redundant consecutive slashes (except leading for UNC)
+        # Strip redundant consecutive slashes while preserving UNC prefixes.
         parts = [p for p in posix_str.split("/") if p]
-        prefix = "/" if posix_str.startswith("/") else ""
+
+        if posix_str.startswith("//"):
+            prefix = "//"
+        elif posix_str.startswith("/"):
+            prefix = "/"
+        else:
+            prefix = ""
+
         return prefix + "/".join(parts)
     return path.as_posix()
 

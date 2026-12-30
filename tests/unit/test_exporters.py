@@ -6,7 +6,7 @@ from pathlib import Path
 
 from buttress.domain.contract import ContractResult, EvaluationSummary
 from buttress.domain.finding import Finding, Severity
-from buttress.domain.graph import DependencyGraph
+from buttress.domain.graph import DependencyEdge, DependencyGraph
 from buttress.domain.import_statement import ImportKind, ImportStatement
 from buttress.domain.module import SourceLocation
 from buttress.infrastructure.exporters.dot import export_graphviz_dot
@@ -21,16 +21,43 @@ from buttress.infrastructure.exporters.sarif import export_sarif
 class TestExporters:
     def test_dot_export(self, simple_graph: DependencyGraph) -> None:
         dot_str = export_graphviz_dot(simple_graph)
-        assert "digraph ButtressDependencyGraph {" in dot_str
+        assert 'digraph "ButtressDependencyGraph" {' in dot_str
         assert '"myapp.interfaces" -> "myapp.services"' in dot_str
         assert '"myapp.services" -> "myapp.domain"' in dot_str
         assert dot_str.endswith("}\n")
+
+    def test_dot_export_escapes_graph_names_and_node_identifiers(self) -> None:
+        source = r'folder\"source'
+        target = 'quoted"name'
+
+        graph = DependencyGraph(
+            nodes={source, target},
+            edges={
+                source: {
+                    target: DependencyEdge(source=source, target=target),
+                }
+            },
+        )
+
+        dot_str = export_graphviz_dot(graph, graph_name=r'my-"graph\name')
+
+        assert r'digraph "my-\"graph\\name" {' in dot_str
+        assert r'    "folder\\\"source";' in dot_str
+        assert r'    "quoted\"name";' in dot_str
+        assert r'    "folder\\\"source" -> "quoted\"name";' in dot_str
 
     def test_mermaid_export(self, simple_graph: DependencyGraph) -> None:
         mermaid_str = export_mermaid(simple_graph)
         assert "flowchart TD" in mermaid_str
         assert 'm_myapp_interfaces["myapp.interfaces"]' in mermaid_str
         assert "m_myapp_interfaces --> m_myapp_services" in mermaid_str
+
+    def test_mermaid_export_escapes_quotes_in_labels(self) -> None:
+        graph = DependencyGraph(nodes={'a"b'}, edges={})
+
+        mermaid_str = export_mermaid(graph)
+
+        assert 'm_a_b["a#quot;b"]' in mermaid_str
 
     def test_mermaid_distinct_ids_for_dotted_and_underscore_modules(self) -> None:
         stmts = [

@@ -8,6 +8,11 @@ from __future__ import annotations
 from buttress.domain.graph import DependencyGraph
 
 
+def _escape_dot_string(value: str) -> str:
+    """Escape a string for use as a quoted Graphviz DOT identifier."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def export_graphviz_dot(
     graph: DependencyGraph,
     *,
@@ -16,14 +21,14 @@ def export_graphviz_dot(
 ) -> str:
     """Serialize DependencyGraph to Graphviz DOT string."""
     lines: list[str] = [
-        f"digraph {graph_name} {{",
+        f'digraph "{_escape_dot_string(graph_name)}" {{',
         '    node [shape=box, style="rounded,filled", fillcolor="#f0f4f8", fontname="Helvetica"];',
         '    edge [color="#4a5568", fontname="Helvetica", fontsize=10];',
     ]
 
     # Declare nodes
     for node in sorted(graph.nodes):
-        escaped_node = node.replace('"', '\\"')
+        escaped_node = _escape_dot_string(node)
         lines.append(f'    "{escaped_node}";')
 
     # Declare edges
@@ -31,8 +36,8 @@ def export_graphviz_dot(
         direct_deps = sorted(graph.direct_dependencies(src))
         for tgt in direct_deps:
             edge = graph.get_edge(src, tgt)
-            escaped_src = src.replace('"', '\\"')
-            escaped_tgt = tgt.replace('"', '\\"')
+            escaped_src = _escape_dot_string(src)
+            escaped_tgt = _escape_dot_string(tgt)
 
             attrs: list[str] = []
             if edge and edge.is_type_checking_only:
